@@ -1,0 +1,14 @@
+[project]
+name = "ai-governance"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "faiss-cpu>=1.16.1",
+    "gradio>=6.33.1",
+    "httpx>=0.29.0",
+    "litellm>=1.113.5",
+    "pypdf>=7.4.0",
+    "python-dotenv>=1.2.4",
+]

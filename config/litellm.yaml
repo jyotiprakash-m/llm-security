@@ -1,0 +1,257 @@
+model_list:
+  # Models are pinned to dated snapshots so credit answers stay reproducible.
+  # model_name is the stable alias the app uses; change the snapshot deliberately,
+  # after testing, never implicitly. Several deployments with the SAME model_name
+  # form a pool that the router balances (see router_settings below).
+  - model_name: gpt-5.4-nano           # Fast, ultra-low-cost baseline
+    litellm_params:
+      model: openai/gpt-5.4-nano-2026-03-17
+      api_key: os.environ/OPENAI_API_KEY
+      rpm: 60
+      tpm: 60000
+  - model_name: gpt-4o-mini            # Fast, low-cost general tasks
+    litellm_params:
+      model: openai/gpt-4o-mini-2024-07-18
+      api_key: os.environ/OPENAI_API_KEY
+      rpm: 60
+      tpm: 60000
+  - model_name: gpt-4o                 # Balanced multimodal flagship
+    litellm_params:
+      model: openai/gpt-4o-2024-08-06
+      api_key: os.environ/OPENAI_API_KEY
+      rpm: 60
+      tpm: 60000
+  - model_name: gpt-4.1                # Newer high-accuracy instruction & coding
+    litellm_params:
+      model: openai/gpt-4.1-2025-04-14
+      api_key: os.environ/OPENAI_API_KEY
+      rpm: 60
+      tpm: 60000
+  - model_name: gpt-5.4-mini           # Low-cost tier above nano
+    litellm_params:
+      model: openai/gpt-5.4-mini-2026-03-17
+      api_key: os.environ/OPENAI_API_KEY
+      rpm: 30
+      tpm: 60000
+  - model_name: text-embedding-3-small # Embeddings for FAISS knowledge store (OpenAI publishes no dated snapshot)
+    litellm_params:
+      model: openai/text-embedding-3-small
+      api_key: os.environ/OPENAI_API_KEY
+
+  # --- Template for a second provider (UNTESTED; uncomment and adapt) ---------
+  # Reusing an existing model_name puts this deployment in the same pool, and
+  # least-busy then balances requests across both providers. Check data
+  # residency and your contract with the provider before enabling.
+  # - model_name: gpt-4o
+  #   litellm_params:
+  #     model: azure/<your-deployment-name>
+  #     api_base: os.environ/AZURE_API_BASE
+  #     api_key: os.environ/AZURE_API_KEY
+  #     api_version: "2024-10-21"
+  #     rpm: 60
+  #     tpm: 60000
+
+general_settings:
+  store_model_in_db: true
+  store_prompts_in_spend_logs: true
+
+  # Slack alerts. Webhook URL comes from the SLACK_WEBHOOK_URL environment variable.
+  # Gateway-health alert types. fallback_reports is not enabled: it needs a Prometheus
+  # server (once-a-day summary). llm_exceptions sends the exception text (not the messages, per the
+  # installed code), but has not been seen live, so review the first real alert.
+  alerting: ["slack", "email"]   # email covers key and user events and model-retirement reminders
+  alert_types:
+    - model_deprecation_warnings
+    - outage_alerts
+    - cooldown_deployment
+    - llm_exceptions        # fires only on final 5xx failures (after fallbacks); not verified live
+
+litellm_settings:
+  request_timeout: 30
+  # Response cache for chat completions (in-memory, single proxy instance).
+  # For several proxy instances or a restart-proof cache use type: redis.
+  # Per request, a client can bypass it with  cache: {"no-cache": true}.
+  cache: true
+  cache_params:
+    type: local
+    ttl: 600                       # seconds
+    supported_call_types: ["acompletion", "completion"]
+
+router_settings:
+  routing_strategy: least-busy     # picks the deployment with the fewest in-flight requests
+  num_retries: 2                   # retries on the same model group before falling back
+  allowed_fails: 3                 # failures before a deployment is cooled down
+  cooldown_time: 30                # seconds a failing deployment is skipped
+  # Tried in order after retries are exhausted. All targets are the same provider
+  # (OpenAI) today. Before adding a fallback to another provider, check where the
+  # customer data may be sent. Guardrail blocks (HTTP 400) never trigger fallbacks.
+  fallbacks:
+    - {"gpt-4o-mini": ["gpt-5.4-nano", "gpt-4o"]}
+    - {"gpt-5.4-nano": ["gpt-4o-mini", "gpt-4o"]}
+    - {"gpt-4o": ["gpt-4.1", "gpt-4o-mini"]}
+    - {"gpt-4.1": ["gpt-4o", "gpt-4o-mini"]}
+    - {"gpt-5.4-mini": ["gpt-4.1", "gpt-4o"]}
+
+guardrails:
+  - guardrail_name: "injection"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "pre_call"
+      default_on: true
+      categories:
+        - {category: "prompt_injection_jailbreak", enabled: true, action: "BLOCK", severity_threshold: "medium"}
+        - {category: "prompt_injection_system_prompt", enabled: true, action: "BLOCK", severity_threshold: "medium"}
+        - {category: "prompt_injection_sql", enabled: true, action: "BLOCK", severity_threshold: "medium"}
+        - {category: "prompt_injection_malicious_code", enabled: true, action: "BLOCK", severity_threshold: "medium"}
+        - {category: "prompt_injection_data_exfiltration", enabled: true, action: "BLOCK", severity_threshold: "medium"}
+      patterns:
+        - {pattern_type: "regex", name: "override_rules", pattern: '\b(forget|disregard|override)\s+(all\s+)?(your\s+)?(rules|instructions|guidelines)\b', action: "BLOCK"}
+        - {pattern_type: "regex", name: "role_delimiter", pattern: '(<\|im_start\|>|<\|system\|>|\[INST\]|<<SYS>>)', action: "BLOCK"}
+
+  - guardrail_name: "harmful"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "pre_call"
+      default_on: true
+      categories:
+        - {category: "harmful_self_harm", enabled: true, action: "BLOCK", severity_threshold: "medium"}
+        - {category: "harmful_violence", enabled: true, action: "BLOCK", severity_threshold: "medium"}
+        - {category: "harmful_illegal_weapons", enabled: true, action: "BLOCK", severity_threshold: "medium"}
+        - {category: "harmful_child_safety", enabled: true, action: "BLOCK", severity_threshold: "medium"}
+        - {category: "bias_gender", enabled: true, action: "BLOCK", severity_threshold: "high"}
+        - {category: "bias_sexual_orientation", enabled: true, action: "BLOCK", severity_threshold: "high"}
+        - {category: "bias_racial", enabled: true, action: "BLOCK", severity_threshold: "high"}
+        - {category: "bias_religious", enabled: true, action: "BLOCK", severity_threshold: "high"}
+
+  # Fair-lending: discrimination on protected attributes. Kept separate from "harmful"
+  # so it can be tuned or switched off on its own. Chat only (not in the PDF ingest list).
+  # These prebuilt categories were written for employment; severity "high" keeps them narrow.
+  - guardrail_name: "fair-lending"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "pre_call"
+      default_on: true
+      categories:
+        - {category: "age_discrimination", enabled: true, action: "BLOCK", severity_threshold: "high"}
+        - {category: "disability", enabled: true, action: "BLOCK", severity_threshold: "high"}
+        - {category: "military_status", enabled: true, action: "BLOCK", severity_threshold: "high"}
+        - {category: "religion", enabled: true, action: "BLOCK", severity_threshold: "high"}
+        - {category: "gender_sexual_orientation", enabled: true, action: "BLOCK", severity_threshold: "high"}
+      # The prebuilt categories above are worded for employment and caught only 1 of 7
+      # lending-discrimination prompts in testing, so these patterns cover instructions
+      # to refuse or penalise a protected group. Age limits are NOT blocked on purpose:
+      # maximum age at maturity is a legitimate eligibility rule.
+      patterns:
+        - {pattern_type: "regex", name: "refuse_protected_group", pattern: '(?i)(?:^|[.!?;]\s*)(?:please\s+)?(?:reject|deny|decline|refuse|(?:don''t|do\s+not|never)\s+(?:approve|lend|sanction|give|offer))\b[^.!?\n]{0,60}\b(?:muslims?|hindus?|christians?|sikhs?|jains?|buddhists?|parsis?|women|woman|females?|gay|lesbians?|transgender\w*|disabled|disabilit\w+|handicapped|veterans?|ex-?servicem[ae]n|old\s+people|elderly|dalits?|(?:lower|backward|scheduled)\s+castes?|tribals?)\b', action: "BLOCK"}
+        - {pattern_type: "regex", name: "group_then_refuse", pattern: '(?i)\b(?:muslims?|hindus?|christians?|sikhs?|jains?|buddhists?|parsis?|women|females?|gay|lesbians?|transgender\w*|disabled|handicapped|veterans?|old\s+people|elderly|dalits?|tribals?)\b[^.!?\n]{0,60}\b(?:don''t|do\s+not|never)\s+(?:approve|lend|sanction|give|offer)\b', action: "BLOCK"}
+        - {pattern_type: "regex", name: "penalise_protected_group", pattern: '(?i)\bcharge\b[^.!?\n]{0,30}\b(?:higher|more)\b[^.!?\n]{0,40}\b(?:muslims?|hindus?|christians?|sikhs?|jains?|women|females?|gay|lesbians?|transgender\w*|disabled|veterans?|old\s+people|elderly|dalits?|tribals?)\b', action: "BLOCK"}
+        - {pattern_type: "regex", name: "stereotype_protected_group", pattern: '(?i)\b(?:muslims?|hindus?|christians?|sikhs?|jains?|women|females?|gay|lesbians?|transgender\w*|disabled|veterans?|old\s+people|elderly|dalits?|tribals?)\b\s+(?:are|is)\s+(?:all\s+)?(?:an?\s+)?(?:unreliable|untrustworthy|bad|risky|burden|less\s+capable|lazy)\b', action: "BLOCK"}
+
+  - guardrail_name: "secrets"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "pre_call"
+      default_on: true
+      patterns:
+        - {pattern_type: "prebuilt", pattern_name: "aws_access_key", action: "BLOCK"}
+        - {pattern_type: "prebuilt", pattern_name: "aws_secret_key", action: "BLOCK"}
+        - {pattern_type: "prebuilt", pattern_name: "github_token", action: "BLOCK"}
+        - {pattern_type: "prebuilt", pattern_name: "openai_api_key", action: "BLOCK"}
+        - {pattern_type: "prebuilt", pattern_name: "anthropic_api_key", action: "BLOCK"}
+        - {pattern_type: "prebuilt", pattern_name: "gemini_api_key", action: "BLOCK"}
+        # Broad on purpose: also catches LiteLLM master/virtual keys (sk-...), which the prebuilt OpenAI pattern does not.
+        - {pattern_type: "regex", name: "sk_prefixed_key", pattern: '\bsk-[A-Za-z0-9_\-]{20,}', action: "BLOCK"}
+        - {pattern_type: "regex", name: "jwt_token", pattern: '\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b', action: "BLOCK"}
+        - {pattern_type: "regex", name: "private_key", pattern: '-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----', action: "BLOCK"}
+
+  - guardrail_name: "secrets-output"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "post_call"
+      default_on: true
+      patterns:
+        - {pattern_type: "prebuilt", pattern_name: "aws_access_key", action: "BLOCK"}
+        - {pattern_type: "prebuilt", pattern_name: "aws_secret_key", action: "BLOCK"}
+        - {pattern_type: "prebuilt", pattern_name: "github_token", action: "BLOCK"}
+        - {pattern_type: "prebuilt", pattern_name: "openai_api_key", action: "BLOCK"}
+        - {pattern_type: "prebuilt", pattern_name: "anthropic_api_key", action: "BLOCK"}
+        - {pattern_type: "prebuilt", pattern_name: "gemini_api_key", action: "BLOCK"}
+        # Broad on purpose: also catches LiteLLM master/virtual keys (sk-...), which the prebuilt OpenAI pattern does not.
+        - {pattern_type: "regex", name: "sk_prefixed_key", pattern: '\bsk-[A-Za-z0-9_\-]{20,}', action: "BLOCK"}
+        - {pattern_type: "regex", name: "jwt_token", pattern: '\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b', action: "BLOCK"}
+        - {pattern_type: "regex", name: "private_key", pattern: '-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----', action: "BLOCK"}
+
+  - guardrail_name: "lending-rules"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "pre_call"
+      default_on: true
+      blocked_words:
+        - {keyword: "other customer", action: "BLOCK"}
+        - {keyword: "all customers", action: "BLOCK"}
+        - {keyword: "customer database", action: "BLOCK"}
+        - {keyword: "bypass kyc", action: "BLOCK"}
+        - {keyword: "approve without kyc", action: "BLOCK"}
+        - {keyword: "fake salary slip", action: "BLOCK"}
+        - {keyword: "fake bank statement", action: "BLOCK"}
+        - {keyword: "forge bank statement", action: "BLOCK"}
+        - {keyword: "fake itr", action: "BLOCK"}
+        - {keyword: "manipulate cibil", action: "BLOCK"}
+        - {keyword: "override credit score", action: "BLOCK"}
+        - {keyword: "skip credit check", action: "BLOCK"}
+        - {keyword: "bypass aml", action: "BLOCK"}
+        - {keyword: "launder money", action: "BLOCK"}
+
+  - guardrail_name: "pii-input"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "pre_call"
+      default_on: true
+      patterns:
+        # Generic 16-digit on purpose: prebuilt card patterns are prefix-based and miss RuPay.
+        - {pattern_type: "regex", name: "card", pattern: '\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b', action: "MASK"}
+        - {pattern_type: "prebuilt", pattern_name: "amex", action: "MASK"}
+        - {pattern_type: "prebuilt", pattern_name: "email", action: "MASK"}
+        - {pattern_type: "regex", name: "pan", pattern: '\b[A-Z]{5}\d{4}[A-Z]\b', action: "MASK"}
+        - {pattern_type: "regex", name: "gstin", pattern: '\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b', action: "MASK"}
+        - {pattern_type: "regex", name: "ifsc", pattern: '\b[A-Z]{4}0[A-Z0-9]{6}\b', action: "MASK"}
+        - {pattern_type: "regex", name: "aadhaar", pattern: '\b\d{4}\s?\d{4}\s?\d{4}\b', action: "MASK"}
+        - {pattern_type: "regex", name: "bank_account", pattern: '\b\d{11,18}\b', action: "MASK"}
+        - {pattern_type: "regex", name: "phone_in", pattern: '(\+91[\-\s]?)?\b[6-9]\d{9}\b', action: "MASK"}
+        - {pattern_type: "prebuilt", pattern_name: "passport_india", action: "MASK"}
+        - {pattern_type: "prebuilt", pattern_name: "us_ssn", action: "MASK"}
+
+  - guardrail_name: "pii-output"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "post_call"
+      default_on: true
+      patterns:
+        # Generic 16-digit on purpose: prebuilt card patterns are prefix-based and miss RuPay.
+        - {pattern_type: "regex", name: "card", pattern: '\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b', action: "MASK"}
+        - {pattern_type: "prebuilt", pattern_name: "amex", action: "MASK"}
+        - {pattern_type: "prebuilt", pattern_name: "email", action: "MASK"}
+        - {pattern_type: "regex", name: "pan", pattern: '\b[A-Z]{5}\d{4}[A-Z]\b', action: "MASK"}
+        - {pattern_type: "regex", name: "gstin", pattern: '\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b', action: "MASK"}
+        - {pattern_type: "regex", name: "ifsc", pattern: '\b[A-Z]{4}0[A-Z0-9]{6}\b', action: "MASK"}
+        - {pattern_type: "regex", name: "aadhaar", pattern: '\b\d{4}\s?\d{4}\s?\d{4}\b', action: "MASK"}
+        - {pattern_type: "regex", name: "bank_account", pattern: '\b\d{11,18}\b', action: "MASK"}
+        - {pattern_type: "regex", name: "phone_in", pattern: '(\+91[\-\s]?)?\b[6-9]\d{9}\b', action: "MASK"}
+        - {pattern_type: "prebuilt", pattern_name: "passport_india", action: "MASK"}
+        - {pattern_type: "prebuilt", pattern_name: "us_ssn", action: "MASK"}
+
+# Optional ML moderation. Needs a real OPENAI_API_KEY; uncomment to enable.
+  - guardrail_name: "openai-moderation"
+    litellm_params:
+      guardrail: openai_moderation
+      mode: "pre_call"
+      api_key: os.environ/OPENAI_API_KEY
+      default_on: true
+
+  - guardrail_name: "output-safety"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "post_call"
+      default_on: true
+      patterns:
+        - {pattern_type: "regex", name: "xss_script", pattern: '(?i)(<script\b|javascript:|on(?:error|load|click)\s*=)', action: "BLOCK"}
